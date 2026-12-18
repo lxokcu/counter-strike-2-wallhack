@@ -1,0 +1,2144 @@
+// cs2_wallhack.cpp - cs2_wallhack.py'nin Win32 C++ portu (salt-okunur, enjeksiyon yok)
+// Derleme (MSVC x64): cl /std:c++17 /EHsc /O2 /utf-8 cs2_wallhack.cpp
+//
+// Duzeltmeler:
+//  1) Handle hijacking: csrss.exe/lsass.exe gibi guvenilir sureclerin cs2.exe
+//     uzerinde acik tutamaclari varsa kullanilir (yoksa kendi handle'imiza donulur).
+//  2) Module stomping: syscall stub'lari VirtualAlloc yerine imzali bir sistem
+//     DLL'inin .text bolumune yazilir.
+//  3) AOB pattern scanning: dwEntityList, dwLocalPlayerController, dwViewMatrix
+//     calisma aninda client.dll icinde taranarak bulunur; bulunamazsa dumper
+//     degeri kullanilir. dwLocalPlayerPawn globaline bagimlilik kaldirildi.
+// Not: Bu harici (external) surumde katmanli pencere yalnizca Cercevesiz Pencere
+//      modunda gorunur. Tam ekran (exclusive fullscreen) icin IDXGISwapChain::Present
+//      kancasi gerekir; o da oyun icine enjekte edilen ayri bir DLL ister.
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <winternl.h>
+#include <mmsystem.h>
+#include <tlhelp32.h>
+#include <winhttp.h>
+
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "advapi32.lib")
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+static_assert(sizeof(void*) == 8, "64-bit derleme gerekli.");
+
+// --- sabitler ---
+
+static const wchar_t* const PROCESS_NAME = L"cs2.exe";
+static const wchar_t* const MODULE_NAME = L"client.dll";
+static const wchar_t* const OVERLAY_CLASS_NAME = L"cs2_wallhack_overlay";
+static constexpr int FRAME_MS = 16;
+static constexpr int MAX_PLAYERS = 64;
+static constexpr int MAX_BLOCK_READ = 256;
+static constexpr double NAME_CACHE_TTL = 5.0;
+static constexpr double ATTACH_RETRY_S = 0.5;
+static constexpr double ERROR_REPRINT_S = 5.0;
+static constexpr double BOX_WIDTH_RATIO = 0.5;
+static constexpr double MIN_BOX_HEIGHT = 4.0;
+
+static const wchar_t* const DUMPER_HOST = L"raw.githubusercontent.com";
+static const wchar_t* const DUMPER_PATH_PREFIX = L"/a2x/cs2-dumper/main/output/";
+static const char* const DUMPER_BASE_URL = "https://raw.githubusercontent.com/a2x/cs2-dumper/main/output/";
+static const wchar_t* const OFFSETS_CACHE_NAME = L"cs2_offsets_cache.json";
+static constexpr long long OFFSETS_CACHE_MAX_AGE_S = 6 * 3600;
+static constexpr int OFFSETS_FETCH_TIMEOUT_S = 3;
+static constexpr int OFFSETS_FETCH_TIMEOUT_MS = OFFSETS_FETCH_TIMEOUT_S * 1000;
+
+using OffsetsMap = std::unordered_map<std::string, int64_t>;
+
+static const OffsetsMap EMBEDDED_OFFSETS = {
+    {"dwEntityList", 0x27145B0},
+    {"dwLocalPlayerController", 0x2536300},
+    {"dwLocalPlayerPawn", 0x255EAB8},
+    {"dwViewMatrix", 0x25643D0},
+    {"m_hPlayerPawn", 0x92C},
+    {"m_bPawnIsAlive", 0x934},
+    {"m_iszPlayerName", 0x6FC},
+    {"m_iHealth", 0x34C},
+    {"m_iTeamNum", 0x3E7},
+    {"m_lifeState", 0x354},
+    {"m_pGameSceneNode", 0x330},
+    {"m_vecViewOffset", 0xF60},
+    {"m_vecAbsOrigin", 0xC8},
+};
+
+static const std::vector<std::string> GLOBAL_OFFSET_NAMES = {
+    "dwEntityList",
+    "dwLocalPlayerController",
+    "dwLocalPlayerPawn",
+    "dwViewMatrix",
+};
+
+static const std::vector<std::pair<std::string, std::string>> FIELD_CLASSES = {
+    {"m_hPlayerPawn", "CCSPlayerController"},
+    {"m_bPawnIsAlive", "CCSPlayerController"},
+    {"m_iszPlayerName", "CBasePlayerController"},
+    {"m_iHealth", "C_BaseEntity"},
+    {"m_iTeamNum", "C_BaseEntity"},
+    {"m_lifeState", "C_BaseEntity"},
+    {"m_pGameSceneNode", "C_BaseEntity"},
+    {"m_vecViewOffset", "C_BaseModelEntity"},
+    {"m_vecAbsOrigin", "CGameSceneNode"},
+};
+
+static const std::vector<std::string> REQUIRED_OFFSET_KEYS = {
+    "dwEntityList",
+    "dwLocalPlayerController",
+    "dwLocalPlayerPawn",
+    "dwViewMatrix",
+    "m_hPlayerPawn",
+    "m_bPawnIsAlive",
+    "m_iszPlayerName",
+    "m_iHealth",
+    "m_iTeamNum",
+    "m_lifeState",
+    "m_pGameSceneNode",
+    "m_vecViewOffset",
+    "m_vecAbsOrigin",
+};
+
+static constexpr uint64_t USER_PTR_MIN = 0x10000;
+static constexpr uint64_t USER_PTR_MAX = 0x00007FFFFFFFFFFFULL;
+
+static const std::map<int, std::string> TEAM_COLORS = {
+    {2, "#FF9C3C"},
+    {3, "#5FA8FF"},
+};
+
+static constexpr uint64_t ENTITY_CHUNK_OFFSET = 0x10;
+static constexpr uint64_t ENTITY_CHUNK_STRIDE = 0x70;
+static constexpr int ENTITY_INDEX_MASK = 0x7FFF;
+static constexpr int ENTITY_CHUNK_SHIFT = 9;
+static constexpr int ENTITY_SLOT_MASK = 0x1FF;
+static constexpr uint32_t INVALID_ENTITY_HANDLE = 0xFFFFFFFF;
+
+// AOB imzalari (kaynak: scros22/cs2-universal-offsets, build 14184).
+// Uc global de RIP-relative bir komutun hedefidir; cozumleme match + 7 + disp32.
+static const char* const PATTERN_ENTITY_LIST = "48 8B 1D ? ? ? ? 48 89 1D ? ? ? ?";
+static const char* const PATTERN_LOCAL_CONTROLLER = "48 8B 05 ? ? ? ? 41 89 BE";
+static const char* const PATTERN_VIEW_MATRIX = "48 8D 0D ? ? ? ? 48 C1 E0 06";
+
+[[noreturn]] static void die(const std::string& message) {
+    std::cerr << message << "\n";
+    std::exit(1);
+}
+
+static bool is_user_ptr(uint64_t value) {
+    return value >= USER_PTR_MIN && value <= USER_PTR_MAX;
+}
+
+static bool is_global_offset(const std::string& key) {
+    return std::find(GLOBAL_OFFSET_NAMES.begin(), GLOBAL_OFFSET_NAMES.end(), key) != GLOBAL_OFFSET_NAMES.end();
+}
+
+static bool valid_offsets(const OffsetsMap& offsets) {
+    for (const std::string& key : REQUIRED_OFFSET_KEYS) {
+        auto it = offsets.find(key);
+        if (it == offsets.end()) return false;
+        const int64_t value = it->second;
+        if (value <= 0) return false;
+        const int64_t limit = is_global_offset(key) ? 0x40000000LL : 0x10000LL;
+        if (value >= limit) return false;
+    }
+    return true;
+}
+
+static double now_epoch() {
+    using namespace std::chrono;
+    return duration<double>(system_clock::now().time_since_epoch()).count();
+}
+
+static void enable_debug_privilege() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return;
+    LUID luid{};
+    if (LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &luid)) {
+        TOKEN_PRIVILEGES privileges{};
+        privileges.PrivilegeCount = 1;
+        privileges.Privileges[0].Luid = luid;
+        privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(token, FALSE, &privileges, sizeof(privileges), nullptr, nullptr);
+    }
+    CloseHandle(token);
+}
+
+static bool process_exists(DWORD pid) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return true;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    bool found = false;
+    if (Process32FirstW(snap, &entry)) {
+        do {
+            if (entry.th32ProcessID == pid) {
+                found = true;
+                break;
+            }
+        } while (Process32NextW(snap, &entry));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+// --- minimal JSON ---
+
+struct Json {
+    enum class Type { Null, Bool, Number, String, Array, Object };
+    Type type = Type::Null;
+    bool boolean = false;
+    double number = 0.0;
+    std::string string;
+    std::vector<Json> array;
+    std::map<std::string, Json> object;
+
+    const Json* get(const std::string& key) const {
+        if (type != Type::Object) return nullptr;
+        auto it = object.find(key);
+        return it == object.end() ? nullptr : &it->second;
+    }
+};
+
+class JsonParser {
+public:
+    explicit JsonParser(const std::string& text) : p_(text.data()), end_(text.data() + text.size()) {}
+
+    bool parse(Json& out) {
+        skip_ws();
+        if (!parse_value(out, 0)) return false;
+        skip_ws();
+        return p_ == end_;
+    }
+
+private:
+    const char* p_;
+    const char* end_;
+
+    void skip_ws() {
+        while (p_ < end_ && (*p_ == ' ' || *p_ == '\n' || *p_ == '\r' || *p_ == '\t')) ++p_;
+    }
+
+    bool match(const char* word) {
+        const char* q = p_;
+        while (*word) {
+            if (q >= end_ || *q != *word) return false;
+            ++q;
+            ++word;
+        }
+        p_ = q;
+        return true;
+    }
+
+    bool parse_value(Json& out, int depth) {
+        if (depth > 256) return false;
+        skip_ws();
+        if (p_ >= end_) return false;
+        const char c = *p_;
+        if (c == '{') return parse_object(out, depth);
+        if (c == '[') return parse_array(out, depth);
+        if (c == '"') {
+            out.type = Json::Type::String;
+            return parse_string(out.string);
+        }
+        if (c == 't' && match("true")) {
+            out.type = Json::Type::Bool;
+            out.boolean = true;
+            return true;
+        }
+        if (c == 'f' && match("false")) {
+            out.type = Json::Type::Bool;
+            out.boolean = false;
+            return true;
+        }
+        if (c == 'n' && match("null")) {
+            out.type = Json::Type::Null;
+            return true;
+        }
+        return parse_number(out);
+    }
+
+    bool parse_number(Json& out) {
+        const char* start = p_;
+        if (p_ < end_ && *p_ == '-') ++p_;
+        if (p_ >= end_ || *p_ < '0' || *p_ > '9') return false;
+        while (p_ < end_ && *p_ >= '0' && *p_ <= '9') ++p_;
+        if (p_ < end_ && *p_ == '.') {
+            ++p_;
+            if (p_ >= end_ || *p_ < '0' || *p_ > '9') return false;
+            while (p_ < end_ && *p_ >= '0' && *p_ <= '9') ++p_;
+        }
+        if (p_ < end_ && (*p_ == 'e' || *p_ == 'E')) {
+            ++p_;
+            if (p_ < end_ && (*p_ == '+' || *p_ == '-')) ++p_;
+            if (p_ >= end_ || *p_ < '0' || *p_ > '9') return false;
+            while (p_ < end_ && *p_ >= '0' && *p_ <= '9') ++p_;
+        }
+        const std::string token(start, p_);
+        out.type = Json::Type::Number;
+        out.number = std::strtod(token.c_str(), nullptr);
+        return true;
+    }
+
+    bool parse_string(std::string& out) {
+        if (p_ >= end_ || *p_ != '"') return false;
+        ++p_;
+        out.clear();
+        while (p_ < end_) {
+            const char c = *p_++;
+            if (c == '"') return true;
+            if (c != '\\') {
+                out.push_back(c);
+                continue;
+            }
+            if (p_ >= end_) return false;
+            const char e = *p_++;
+            switch (e) {
+            case '"': out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/': out.push_back('/'); break;
+            case 'b': out.push_back('\b'); break;
+            case 'f': out.push_back('\f'); break;
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            case 'u': {
+                if (end_ - p_ < 4) return false;
+                unsigned code = 0;
+                for (int i = 0; i < 4; ++i) {
+                    const char h = *p_++;
+                    code <<= 4;
+                    if (h >= '0' && h <= '9') code |= unsigned(h - '0');
+                    else if (h >= 'a' && h <= 'f') code |= unsigned(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') code |= unsigned(h - 'A' + 10);
+                    else return false;
+                }
+                if (code < 0x80) {
+                    out.push_back(char(code));
+                } else if (code < 0x800) {
+                    out.push_back(char(0xC0 | (code >> 6)));
+                    out.push_back(char(0x80 | (code & 0x3F)));
+                } else {
+                    out.push_back(char(0xE0 | (code >> 12)));
+                    out.push_back(char(0x80 | ((code >> 6) & 0x3F)));
+                    out.push_back(char(0x80 | (code & 0x3F)));
+                }
+                break;
+            }
+            default: return false;
+            }
+        }
+        return false;
+    }
+
+    bool parse_object(Json& out, int depth) {
+        ++p_;
+        out.type = Json::Type::Object;
+        skip_ws();
+        if (p_ < end_ && *p_ == '}') {
+            ++p_;
+            return true;
+        }
+        while (p_ < end_) {
+            skip_ws();
+            std::string key;
+            if (!parse_string(key)) return false;
+            skip_ws();
+            if (p_ >= end_ || *p_ != ':') return false;
+            ++p_;
+            Json value;
+            if (!parse_value(value, depth + 1)) return false;
+            out.object.emplace(std::move(key), std::move(value));
+            skip_ws();
+            if (p_ >= end_) return false;
+            if (*p_ == ',') {
+                ++p_;
+                continue;
+            }
+            if (*p_ == '}') {
+                ++p_;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    bool parse_array(Json& out, int depth) {
+        ++p_;
+        out.type = Json::Type::Array;
+        skip_ws();
+        if (p_ < end_ && *p_ == ']') {
+            ++p_;
+            return true;
+        }
+        while (p_ < end_) {
+            Json value;
+            if (!parse_value(value, depth + 1)) return false;
+            out.array.push_back(std::move(value));
+            skip_ws();
+            if (p_ >= end_) return false;
+            if (*p_ == ',') {
+                ++p_;
+                continue;
+            }
+            if (*p_ == ']') {
+                ++p_;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+};
+
+static std::optional<Json> parse_json(const std::string& text) {
+    Json root;
+    JsonParser parser(text);
+    if (!parser.parse(root)) return std::nullopt;
+    return root;
+}
+
+// --- dosya ve onbellek ---
+
+static std::optional<std::string> read_text_file(const std::wstring& path) {
+    std::ifstream handle(std::filesystem::path(path), std::ios::binary);
+    if (!handle) return std::nullopt;
+    std::ostringstream buffer;
+    buffer << handle.rdbuf();
+    if (handle.bad()) return std::nullopt;
+    return buffer.str();
+}
+
+static std::wstring cache_path() {
+    std::wstring module_path(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(
+            nullptr, module_path.data(), static_cast<DWORD>(module_path.size()));
+        if (length == 0) return OFFSETS_CACHE_NAME;
+        if (length < module_path.size()) {
+            module_path.resize(length);
+            const std::filesystem::path directory = std::filesystem::path(module_path).parent_path();
+            return (directory / OFFSETS_CACHE_NAME).wstring();
+        }
+        if (module_path.size() >= 32768) return OFFSETS_CACHE_NAME;
+        module_path.resize(module_path.size() * 2);
+    }
+}
+
+struct CacheData {
+    OffsetsMap offsets;
+    double fetched_at = 0.0;
+};
+
+static std::optional<CacheData> read_cache(const std::wstring& path) {
+    auto text = read_text_file(path);
+    if (!text) return std::nullopt;
+    auto root = parse_json(*text);
+    if (!root || root->type != Json::Type::Object) return std::nullopt;
+    const Json* offsets_node = root->get("offsets");
+    const Json* fetched_node = root->get("fetched_at");
+    if (!offsets_node || offsets_node->type != Json::Type::Object) return std::nullopt;
+    if (!fetched_node || fetched_node->type != Json::Type::Number) return std::nullopt;
+    OffsetsMap offsets;
+    for (const auto& kv : offsets_node->object) {
+        if (kv.second.type != Json::Type::Number) continue;
+        offsets[kv.first] = static_cast<int64_t>(kv.second.number);
+    }
+    if (!valid_offsets(offsets)) return std::nullopt;
+    CacheData data;
+    data.offsets = std::move(offsets);
+    data.fetched_at = fetched_node->number;
+    return data;
+}
+
+static bool write_cache(const std::wstring& path, const OffsetsMap& offsets) {
+    std::ostringstream out;
+    out << "{\n"
+        << "  \"fetched_at\": " << std::setprecision(17) << now_epoch() << ",\n"
+        << "  \"source\": \"" << DUMPER_BASE_URL << "\",\n"
+        << "  \"offsets\": {\n";
+    std::vector<std::pair<std::string, int64_t>> items(offsets.begin(), offsets.end());
+    std::sort(items.begin(), items.end(),
+        [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (size_t i = 0; i < items.size(); ++i) {
+        out << "    \"" << items[i].first << "\": " << items[i].second
+            << (i + 1 < items.size() ? "," : "") << "\n";
+    }
+    out << "  }\n}\n";
+    const std::wstring tmp_path = path + L".tmp";
+    {
+        std::ofstream handle(std::filesystem::path(tmp_path), std::ios::binary | std::ios::trunc);
+        if (!handle) return false;
+        const std::string text = out.str();
+        handle.write(text.data(), static_cast<std::streamsize>(text.size()));
+        handle.flush();
+        if (!handle) {
+            handle.close();
+            DeleteFileW(tmp_path.c_str());
+            return false;
+        }
+    }
+    if (!MoveFileExW(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+// --- dumper ofsetleri ---
+
+static std::optional<int64_t> schema_field_offset(const Json& classes, const std::string& class_name,
+    const std::string& field_name) {
+    std::unordered_set<std::string> seen;
+    std::string current = class_name;
+    while (!current.empty() && !seen.count(current)) {
+        seen.insert(current);
+        const Json* node = classes.get(current);
+        if (!node || node->type != Json::Type::Object) return std::nullopt;
+        const Json* fields = node->get("fields");
+        if (fields && fields->type == Json::Type::Object) {
+            const Json* value = fields->get(field_name);
+            if (value && value->type == Json::Type::Number) {
+                return static_cast<int64_t>(value->number);
+            }
+        }
+        const Json* parent = node->get("parent");
+        current = (parent && parent->type == Json::Type::String) ? parent->string : "";
+    }
+    return std::nullopt;
+}
+
+static bool resolve_dumper_offsets(const Json& offsets_json, const Json& client_dll_json,
+    OffsetsMap& resolved, std::string& error) {
+    const Json* globals_block = offsets_json.get("client.dll");
+    if (!globals_block || globals_block->type != Json::Type::Object) {
+        error = "offsets.json icinde client.dll bolumu yok";
+        return false;
+    }
+    for (const std::string& name : GLOBAL_OFFSET_NAMES) {
+        const Json* value = globals_block->get(name);
+        if (!value || value->type != Json::Type::Number) {
+            error = "offsets.json icinde " + name + " yok";
+            return false;
+        }
+        resolved[name] = static_cast<int64_t>(value->number);
+    }
+    const Json* client_block = client_dll_json.get("client.dll");
+    const Json* classes = (client_block && client_block->type == Json::Type::Object)
+        ? client_block->get("classes")
+        : nullptr;
+    if (!classes || classes->type != Json::Type::Object) {
+        error = "client_dll.json icinde client.dll.classes bolumu yok";
+        return false;
+    }
+    for (const auto& fc : FIELD_CLASSES) {
+        auto value = schema_field_offset(*classes, fc.second, fc.first);
+        if (!value) {
+            error = "client_dll.json icinde " + fc.second + "." + fc.first + " yok";
+            return false;
+        }
+        resolved[fc.first] = *value;
+    }
+    if (!valid_offsets(resolved)) {
+        error = "dumper degerleri makul aralikta degil";
+        return false;
+    }
+    return true;
+}
+
+static std::optional<std::string> fetch_url_text(const std::wstring& path_and_query,
+    std::string& error, int timeout_ms) {
+    HINTERNET session = nullptr, connect = nullptr, request = nullptr;
+    auto cleanup = [&] {
+        if (request) WinHttpCloseHandle(request);
+        if (connect) WinHttpCloseHandle(connect);
+        if (session) WinHttpCloseHandle(session);
+    };
+    auto fail = [&](const std::string& what) -> std::optional<std::string> {
+        const DWORD code = GetLastError();
+        error = what + " (hata " + std::to_string(code) + ")";
+        cleanup();
+        return std::nullopt;
+    };
+
+    session = WinHttpOpen(L"cs2-wallhack-offsets/1.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) return fail("WinHttpOpen basarisiz");
+    WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+
+    connect = WinHttpConnect(session, DUMPER_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!connect) return fail("WinHttpConnect basarisiz");
+
+    request = WinHttpOpenRequest(connect, L"GET", path_and_query.c_str(), nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!request) return fail("WinHttpOpenRequest basarisiz");
+
+    if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+        return fail("WinHttpSendRequest basarisiz");
+    }
+    if (!WinHttpReceiveResponse(request, nullptr)) return fail("WinHttpReceiveResponse basarisiz");
+
+    DWORD status = 0, status_size = sizeof(status);
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
+        WINHTTP_NO_HEADER_INDEX)) {
+        return fail("HTTP durum kodu okunamadi");
+    }
+    if (status != 200) {
+        cleanup();
+        error = "HTTP " + std::to_string(status);
+        return std::nullopt;
+    }
+
+    std::string body;
+    for (;;) {
+        DWORD available = 0;
+        if (!WinHttpQueryDataAvailable(request, &available)) {
+            return fail("WinHttpQueryDataAvailable basarisiz");
+        }
+        if (available == 0) break;
+        std::string chunk(available, '\0');
+        DWORD received = 0;
+        if (!WinHttpReadData(request, chunk.data(), available, &received)) {
+            return fail("WinHttpReadData basarisiz");
+        }
+        if (received == 0) break;
+        body.append(chunk.data(), received);
+    }
+    cleanup();
+    return body;
+}
+
+static std::optional<Json> fetch_dumper_json(const wchar_t* name, std::string& error) {
+    std::string fetch_error;
+    auto text = fetch_url_text(std::wstring(DUMPER_PATH_PREFIX) + name, fetch_error,
+        OFFSETS_FETCH_TIMEOUT_MS);
+    if (!text) {
+        error = fetch_error;
+        return std::nullopt;
+    }
+    auto doc = parse_json(*text);
+    if (!doc) {
+        error = "gecersiz JSON";
+        return std::nullopt;
+    }
+    return doc;
+}
+
+static std::optional<OffsetsMap> fetch_dumper_offsets(std::string& error) {
+    std::string offsets_error;
+    auto offsets_json = fetch_dumper_json(L"offsets.json", offsets_error);
+    if (!offsets_json) {
+        error = "offsets.json alinamadi: " + offsets_error;
+        return std::nullopt;
+    }
+    std::string client_error;
+    auto client_json = fetch_dumper_json(L"client_dll.json", client_error);
+    if (!client_json) {
+        error = "client_dll.json alinamadi: " + client_error;
+        return std::nullopt;
+    }
+    OffsetsMap resolved;
+    std::string resolve_error;
+    if (!resolve_dumper_offsets(*offsets_json, *client_json, resolved, resolve_error)) {
+        error = resolve_error;
+        return std::nullopt;
+    }
+    return resolved;
+}
+
+struct LoadResult {
+    OffsetsMap offsets;
+    std::string source;
+};
+
+static LoadResult load_offsets(const std::optional<std::wstring>& manual_path) {
+    if (manual_path) {
+        auto text = read_text_file(manual_path);
+        if (!text) die("--offsets dosyasi okunamadi");
+        auto json = parse_json(*text);
+        if (!json) die("--offsets dosyasi okunamadi: gecersiz JSON");
+        const Json* candidate_node = nullptr;
+        if (json->type == Json::Type::Object) {
+            const Json* inner = json->get("offsets");
+            candidate_node = inner ? inner : &*json;
+        }
+        OffsetsMap candidate;
+        if (candidate_node && candidate_node->type == Json::Type::Object) {
+            for (const auto& kv : candidate_node->object) {
+                if (kv.second.type == Json::Type::Number) {
+                    candidate[kv.first] = static_cast<int64_t>(kv.second.number);
+                }
+            }
+        }
+        if (!valid_offsets(candidate)) {
+            die("--offsets dosyasi gerekli alanlari icermiyor veya degerleri gecersiz.");
+        }
+        return {candidate, "dosya: " + std::filesystem::path(*manual_path).string()};
+    }
+
+    const std::wstring path = cache_path();
+    auto cache = read_cache(path);
+    if (cache) {
+        const double age = now_epoch() - cache->fetched_at;
+        if (age >= 0 && age < static_cast<double>(OFFSETS_CACHE_MAX_AGE_S)) {
+            return {cache->offsets, "onbellek (" + std::to_string(static_cast<long long>(age)) + " sn once)"};
+        }
+    }
+
+    std::string error;
+    auto fetched = fetch_dumper_offsets(error);
+    if (fetched) {
+        if (!write_cache(path, *fetched)) {
+            std::cerr << "offsets: onbellek dosyasi yazilamadi; internet degerleri bu oturumda kullaniliyor.\n";
+        }
+        return {*fetched, "a2x/cs2-dumper (internet)"};
+    }
+
+    if (cache) {
+        std::cerr << "offsets: internetten alinamadi (" << error << "); eski onbellek kullaniliyor.\n";
+        return {cache->offsets, "eski onbellek"};
+    }
+
+    std::cerr << "offsets: internetten alinamadi (" << error << "); gomulu degerler kullaniliyor.\n";
+    return {EMBEDDED_OFFSETS, "gomulu degerler"};
+}
+
+static std::string trim_ascii(std::string s) {
+    auto ws = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    size_t a = 0, b = s.size();
+    while (a < b && ws(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && ws(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+static std::optional<DWORD> find_pid(const std::wstring& name) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (!snap || snap == INVALID_HANDLE_VALUE) return std::nullopt;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    std::optional<DWORD> result;
+    if (Process32FirstW(snap, &entry)) {
+        do {
+            if (_wcsicmp(entry.szExeFile, name.c_str()) == 0) {
+                result = entry.th32ProcessID;
+                break;
+            }
+        } while (Process32NextW(snap, &entry));
+    }
+    CloseHandle(snap);
+    return result;
+}
+
+static uint64_t find_module_base(DWORD pid, const std::wstring& module_name) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (!snap || snap == INVALID_HANDLE_VALUE) return 0;
+    MODULEENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    uint64_t base = 0;
+    if (Module32FirstW(snap, &entry)) {
+        do {
+            if (_wcsicmp(entry.szModule, module_name.c_str()) == 0) {
+                base = reinterpret_cast<uint64_t>(entry.modBaseAddr);
+                break;
+            }
+        } while (Module32NextW(snap, &entry));
+    }
+    CloseHandle(snap);
+    return base;
+}
+
+// --- module stomping: stub'lar imzali bir sistem DLL'inin .text bolumune yazilir ---
+
+namespace stomp {
+
+struct Site {
+    uint8_t* address = nullptr;
+    size_t capacity = 0;
+    std::wstring module_name;
+};
+
+static Site g_site;
+
+static bool find_text_section(HMODULE module, uint8_t*& address, size_t& capacity) {
+    auto* base = reinterpret_cast<uint8_t*>(module);
+    if (!base) return false;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    const IMAGE_SECTION_HEADER* sections = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        const IMAGE_SECTION_HEADER& section = sections[i];
+        if (std::memcmp(section.Name, ".text", 5) != 0) continue;
+        if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+        const size_t size = static_cast<size_t>(section.Misc.VirtualSize);
+        if (size == 0) return false;
+        address = base + section.VirtualAddress;
+        capacity = size;
+        return true;
+    }
+    return false;
+}
+
+static bool ensure_site(size_t required) {
+    if (g_site.address && g_site.capacity >= required) return true;
+    static const wchar_t* const kCandidates[] = {
+        L"wtsapi32.dll",
+        L"msimg32.dll",
+        L"virtdisk.dll",
+        L"dwrite.dll",
+    };
+    for (const wchar_t* name : kCandidates) {
+        // Zaten yuklu bir modulu ezmeyelim; onu kullanan kod olabilir.
+        if (GetModuleHandleW(name) != nullptr) continue;
+        HMODULE module = LoadLibraryW(name);
+        if (!module) continue;
+        uint8_t* text = nullptr;
+        size_t capacity = 0;
+        if (!find_text_section(module, text, capacity) || capacity < required) continue;
+        g_site.address = text;
+        g_site.capacity = capacity;
+        g_site.module_name = name;
+        return true;
+    }
+    return false;
+}
+
+} // namespace stomp
+
+// --- dogrudan sistem cagrilari (Indirect Syscall + sahte donus adresi) ---
+
+namespace sys_ {
+
+using NtOpenProcessFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PCLIENT_ID);
+using NtReadVirtualMemoryFn = NTSTATUS(NTAPI*)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
+using NtCloseFn = NTSTATUS(NTAPI*)(HANDLE);
+using NtQuerySystemInformationFn = NTSTATUS(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
+
+static NtOpenProcessFn g_open = nullptr;
+static NtReadVirtualMemoryFn g_read = nullptr;
+static NtCloseFn g_close = nullptr;
+static bool g_initialized = false;
+static bool g_ready = false;
+static std::wstring g_stub_source = L"yok";
+
+static constexpr size_t STUB_STRIDE = 256;
+static constexpr size_t STUB_COUNT = 3;
+static constexpr uint32_t STACK_COPY_BYTES = 0x28; // 32 bayt shadow space + 5. arguman
+static constexpr ULONG SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS = 64;
+static constexpr NTSTATUS STATUS_INFO_LENGTH_MISMATCH_VALUE = static_cast<NTSTATUS>(0xC0000004);
+
+struct NtStubInfo {
+    uint32_t ssn = 0;
+    const uint8_t* syscall_addr = nullptr;
+};
+
+static NtStubInfo read_nt_stub(HMODULE ntdll, const char* name) {
+    NtStubInfo info;
+    const auto fn = reinterpret_cast<const uint8_t*>(GetProcAddress(ntdll, name));
+    if (!fn) return info;
+    // 4C 8B D1 B8 <imm32> : mov r10, rcx ; mov eax, SSN
+    if (fn[0] == 0x4C && fn[1] == 0x8B && fn[2] == 0xD1 && fn[3] == 0xB8) {
+        std::memcpy(&info.ssn, fn + 4, sizeof(info.ssn));
+    }
+    // Stub govdesindeki syscall; ret (0F 05 C3) ciftinin adresi.
+    for (int i = 8; i + 2 < 32; ++i) {
+        if (fn[i] == 0x0F && fn[i + 1] == 0x05 && fn[i + 2] == 0xC3) {
+            info.syscall_addr = fn + i;
+            break;
+        }
+    }
+    return info;
+}
+
+struct LandingPad {
+    const uint8_t* address = nullptr;
+    uint8_t size = 0;
+};
+
+// ntdll export'larinin ilk 255 baytinda "add rsp, imm8 ; ret" (48 83 C4 XX C3) arar.
+static LandingPad find_landing_pad(HMODULE ntdll) {
+    LandingPad pad;
+    const auto* base = reinterpret_cast<const uint8_t*>(ntdll);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return pad;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return pad;
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dir.VirtualAddress || !dir.Size) return pad;
+    const auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
+    const auto* ordinals = reinterpret_cast<const WORD*>(base + exports->AddressOfNameOrdinals);
+    const auto* functions = reinterpret_cast<const DWORD*>(base + exports->AddressOfFunctions);
+    for (DWORD i = 0; i < exports->NumberOfNames; ++i) {
+        const uint32_t rva = functions[ordinals[i]];
+        if (rva >= dir.VirtualAddress && rva < dir.VirtualAddress + dir.Size) continue; // forwarder
+        const uint8_t* fn = base + rva;
+        for (int off = 0; off + 5 <= 255; ++off) {
+            if (fn[off] == 0x48 && fn[off + 1] == 0x83 && fn[off + 2] == 0xC4 &&
+                fn[off + 4] == 0xC3) {
+                const uint8_t amount = fn[off + 3];
+                if (amount >= 0x58 && amount < 0x80) {
+                    pad.address = fn + off;
+                    pad.size = amount;
+                    return pad;
+                }
+            }
+        }
+    }
+    return pad;
+}
+
+static void emit32(uint8_t*& p, uint32_t value) {
+    std::memcpy(p, &value, sizeof(value));
+    p += 4;
+}
+
+static void emit64(uint8_t*& p, uint64_t value) {
+    std::memcpy(p, &value, sizeof(value));
+    p += 8;
+}
+
+// mov r10, rcx ; mov eax, SSN ; jmp qword ptr [rip+0] -> ntdll syscall
+static void write_plain_stub(uint8_t* at, uint32_t ssn, const uint8_t* syscall_addr) {
+    uint8_t* p = at;
+    *p++ = 0x4C; *p++ = 0x8B; *p++ = 0xD1;
+    *p++ = 0xB8; emit32(p, ssn);
+    *p++ = 0xFF; *p++ = 0x25; emit32(p, 0);
+    emit64(p, reinterpret_cast<uint64_t>(syscall_addr));
+}
+
+// sub rsp, X
+// 5 x { mov rax, [rsp+X+8+off] ; mov [rsp+off], rax } (shadow space + 5. arguman)
+// mov r10, rcx ; mov eax, SSN ; mov r11, landing ; push r11
+// jmp qword ptr [rip+0] -> ntdll syscall
+static void write_spoof_stub(uint8_t* at, uint32_t ssn, const uint8_t* syscall_addr,
+    const LandingPad& pad) {
+    uint8_t* p = at;
+    *p++ = 0x48; *p++ = 0x81; *p++ = 0xEC; emit32(p, pad.size);
+    for (uint32_t off = 0; off < STACK_COPY_BYTES; off += 8) {
+        *p++ = 0x48; *p++ = 0x8B; *p++ = 0x84; *p++ = 0x24; // mov rax, [rsp+disp32]
+        emit32(p, static_cast<uint32_t>(pad.size) + 8u + off);
+        *p++ = 0x48; *p++ = 0x89; *p++ = 0x84; *p++ = 0x24; // mov [rsp+disp32], rax
+        emit32(p, off);
+    }
+    *p++ = 0x4C; *p++ = 0x8B; *p++ = 0xD1;
+    *p++ = 0xB8; emit32(p, ssn);
+    *p++ = 0x49; *p++ = 0xBB; emit64(p, reinterpret_cast<uint64_t>(pad.address));
+    *p++ = 0x41; *p++ = 0x53;
+    *p++ = 0xFF; *p++ = 0x25; emit32(p, 0);
+    emit64(p, reinterpret_cast<uint64_t>(syscall_addr));
+}
+
+static bool init() {
+    if (g_initialized) return g_ready;
+    g_initialized = true;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+
+    NtStubInfo open_info = read_nt_stub(ntdll, "NtOpenProcess");
+    NtStubInfo read_info = read_nt_stub(ntdll, "NtReadVirtualMemory");
+    NtStubInfo close_info = read_nt_stub(ntdll, "NtClose");
+
+    // Windows 10/11 x64 yedek numaralari (stub okunamazsa).
+    if (!open_info.ssn) open_info.ssn = 0x26;
+    if (!read_info.ssn) read_info.ssn = 0x3F;
+    if (!close_info.ssn) close_info.ssn = 0x0F;
+
+    const uint8_t* syscall_addr = open_info.syscall_addr ? open_info.syscall_addr
+        : read_info.syscall_addr ? read_info.syscall_addr
+        : close_info.syscall_addr;
+    if (!syscall_addr) return false;
+    if (!open_info.syscall_addr) open_info.syscall_addr = syscall_addr;
+    if (!read_info.syscall_addr) read_info.syscall_addr = syscall_addr;
+    if (!close_info.syscall_addr) close_info.syscall_addr = syscall_addr;
+
+    const size_t total = STUB_STRIDE * STUB_COUNT;
+    uint8_t* page = nullptr;
+    bool stomped = false;
+    DWORD restore_protect = PAGE_EXECUTE_READ;
+
+    if (stomp::ensure_site(total)) {
+        DWORD previous = 0;
+        if (VirtualProtect(stomp::g_site.address, total, PAGE_EXECUTE_READWRITE, &previous)) {
+            page = stomp::g_site.address;
+            restore_protect = previous;
+            stomped = true;
+        }
+    }
+    if (!page) {
+        page = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, total, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!page) return false;
+    }
+
+    const LandingPad pad = find_landing_pad(ntdll);
+    if (pad.address) {
+        write_spoof_stub(page, open_info.ssn, open_info.syscall_addr, pad);
+        write_spoof_stub(page + STUB_STRIDE, read_info.ssn, read_info.syscall_addr, pad);
+        write_spoof_stub(page + STUB_STRIDE * 2, close_info.ssn, close_info.syscall_addr, pad);
+    } else {
+        write_plain_stub(page, open_info.ssn, open_info.syscall_addr);
+        write_plain_stub(page + STUB_STRIDE, read_info.ssn, read_info.syscall_addr);
+        write_plain_stub(page + STUB_STRIDE * 2, close_info.ssn, close_info.syscall_addr);
+    }
+
+    DWORD old_protect = 0;
+    if (!VirtualProtect(page, total, restore_protect, &old_protect)) {
+        if (!stomped) {
+            VirtualFree(page, 0, MEM_RELEASE);
+            return false;
+        }
+    }
+    FlushInstructionCache(GetCurrentProcess(), page, total);
+
+    g_stub_source = stomped
+        ? (L"module stomp: " + stomp::g_site.module_name + L" (.text)")
+        : std::wstring(L"VirtualAlloc (yedek)");
+
+    g_open = reinterpret_cast<NtOpenProcessFn>(page);
+    g_read = reinterpret_cast<NtReadVirtualMemoryFn>(page + STUB_STRIDE);
+    g_close = reinterpret_cast<NtCloseFn>(page + STUB_STRIDE * 2);
+    g_ready = true;
+    return true;
+}
+
+static std::wstring stub_source() { return g_stub_source; }
+
+static HANDLE open_process(DWORD pid, ACCESS_MASK access, NTSTATUS* status_out = nullptr) {
+    if (!init()) {
+        if (status_out) *status_out = static_cast<NTSTATUS>(0xC000007A);
+        return nullptr;
+    }
+    CLIENT_ID client{};
+    client.UniqueProcess = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(pid));
+    OBJECT_ATTRIBUTES attributes{};
+    attributes.Length = static_cast<ULONG>(sizeof(attributes));
+    HANDLE handle = nullptr;
+    const NTSTATUS status = g_open(&handle, access, &attributes, &client);
+    if (status_out) *status_out = status;
+    if (status < 0 || !handle) {
+        if (handle) g_close(handle);
+        return nullptr;
+    }
+    return handle;
+}
+
+static bool read_memory(HANDLE handle, uint64_t address, void* buffer, size_t size,
+    NTSTATUS* status_out = nullptr) {
+    if (!init() || !g_read || !handle || !buffer || size == 0) {
+        if (status_out) *status_out = static_cast<NTSTATUS>(0xC000000D);
+        return false;
+    }
+    SIZE_T done = 0;
+    const NTSTATUS status = g_read(handle, reinterpret_cast<PVOID>(static_cast<uintptr_t>(address)),
+        buffer, size, &done);
+    if (status_out) *status_out = status;
+    return status >= 0 && done == size;
+}
+
+static void close_handle(HANDLE handle) {
+    if (handle && g_close) g_close(handle);
+}
+
+// --- handle hijacking ---
+
+struct SystemHandleEntryEx {
+    PVOID Object;
+    ULONG_PTR UniqueProcessId;
+    HANDLE HandleValue;
+    ULONG GrantedAccess;
+    USHORT CreatorBackTraceIndex;
+    USHORT ObjectTypeIndex;
+    ULONG HandleAttributes;
+    ULONG Reserved;
+};
+
+struct SystemHandleInformationEx {
+    ULONG_PTR NumberOfHandles;
+    ULONG_PTR Reserved;
+    SystemHandleEntryEx Handles[1];
+};
+
+static bool enumerate_system_handles(std::vector<uint64_t>& storage) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+    auto query = reinterpret_cast<NtQuerySystemInformationFn>(
+        GetProcAddress(ntdll, "NtQuerySystemInformation"));
+    if (!query) return false;
+    ULONG bytes = 1u << 20;
+    for (int attempt = 0; attempt < 12; ++attempt) {
+        storage.resize((bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+        ULONG returned = 0;
+        const NTSTATUS status = query(SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS,
+            storage.data(), bytes, &returned);
+        if (status >= 0) return true;
+        if (status != STATUS_INFO_LENGTH_MISMATCH_VALUE) return false;
+        bytes = (returned > bytes) ? returned + 65536u : bytes * 2u;
+        if (bytes > (256u << 20)) return false;
+    }
+    return false;
+}
+
+static bool trusted_handle_source(const std::wstring& name) {
+    static const wchar_t* const kSources[] = {
+        L"csrss.exe",
+        L"lsass.exe",
+        L"wininit.exe",
+        L"services.exe",
+        L"smss.exe",
+        L"steam.exe",
+        L"steamwebhelper.exe",
+        L"dwm.exe",
+    };
+    for (const wchar_t* source : kSources) {
+        if (_wcsicmp(name.c_str(), source) == 0) return true;
+    }
+    return false;
+}
+
+static bool hijack_process_handle(DWORD pid, uint64_t probe_address,
+    HANDLE* handle_out, std::wstring* source_out) {
+    if (!handle_out || !probe_address || !init()) return false;
+    std::vector<uint64_t> storage;
+    if (!enumerate_system_handles(storage)) return false;
+    const auto* info = reinterpret_cast<const SystemHandleInformationEx*>(storage.data());
+    const DWORD self = GetCurrentProcessId();
+
+    std::unordered_map<DWORD, std::wstring> candidates;
+    {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) return false;
+        PROCESSENTRY32W entry{};
+        entry.dwSize = sizeof(entry);
+        if (Process32FirstW(snap, &entry)) {
+            do {
+                if (entry.th32ProcessID == 0 || entry.th32ProcessID == self) continue;
+                if (trusted_handle_source(entry.szExeFile)) {
+                    candidates.emplace(entry.th32ProcessID, entry.szExeFile);
+                }
+            } while (Process32NextW(snap, &entry));
+        }
+        CloseHandle(snap);
+    }
+
+    for (const auto& candidate : candidates) {
+        HANDLE owner = OpenProcess(PROCESS_DUP_HANDLE, FALSE, candidate.first);
+        if (!owner) continue;
+        bool taken = false;
+        for (ULONG_PTR i = 0; i < info->NumberOfHandles && !taken; ++i) {
+            const SystemHandleEntryEx& entry = info->Handles[i];
+            if (entry.UniqueProcessId != candidate.first) continue;
+            if ((entry.GrantedAccess & PROCESS_VM_READ) == 0) continue;
+            HANDLE duplicate = nullptr;
+            if (!DuplicateHandle(owner, entry.HandleValue, GetCurrentProcess(), &duplicate,
+                    0, FALSE, DUPLICATE_SAME_ACCESS) || !duplicate) {
+                continue;
+            }
+            if (GetProcessId(duplicate) != pid) {
+                CloseHandle(duplicate);
+                continue;
+            }
+            uint8_t probe = 0;
+            if (read_memory(duplicate, probe_address, &probe, 1)) {
+                *handle_out = duplicate;
+                if (source_out) {
+                    *source_out = candidate.second + L" (pid " +
+                        std::to_wstring(candidate.first) + L")";
+                }
+                taken = true;
+                break;
+            }
+            CloseHandle(duplicate);
+        }
+        CloseHandle(owner);
+        if (taken) return true;
+    }
+    return false;
+}
+
+} // namespace sys_
+
+class Process {
+public:
+    Process(DWORD pid, uint64_t probe_address) : probe_address_(probe_address) { open(pid); }
+
+    ~Process() { close(); }
+
+    Process(const Process&) = delete;
+    Process& operator=(const Process&) = delete;
+
+    bool open(DWORD pid) {
+        close();
+        pid_ = pid;
+        HANDLE hijacked = nullptr;
+        std::wstring source;
+        if (sys_::hijack_process_handle(pid, probe_address_, &hijacked, &source)) {
+            handle_ = hijacked;
+            hijack_source_ = source;
+            last_status_ = 0;
+            return true;
+        }
+        handle_ = sys_::open_process(
+            pid, PROCESS_VM_READ | PROCESS_QUERY_INFORMATION | SYNCHRONIZE, &last_status_);
+        hijack_source_.clear();
+        return handle_ != nullptr;
+    }
+
+    bool is_open() const { return handle_ != nullptr; }
+
+    NTSTATUS last_status() const { return last_status_; }
+
+    const std::wstring& hijack_source() const { return hijack_source_; }
+
+    bool read(uint64_t address, void* buffer, size_t size) const {
+        if (address == 0 || buffer == nullptr || size == 0) return false;
+        return sys_::read_memory(handle_, address, buffer, size);
+    }
+
+    template <typename T>
+    std::optional<T> read_as(uint64_t address) const {
+        T value{};
+        if (!read(address, &value, sizeof(T))) return std::nullopt;
+        return value;
+    }
+
+    uint64_t u64(uint64_t address) const {
+        auto v = read_as<uint64_t>(address);
+        return v ? *v : 0;
+    }
+
+    uint32_t u32(uint64_t address) const {
+        auto v = read_as<uint32_t>(address);
+        return v ? *v : 0;
+    }
+
+    int32_t i32(uint64_t address) const {
+        auto v = read_as<int32_t>(address);
+        return v ? *v : 0;
+    }
+
+    uint8_t u8(uint64_t address) const {
+        auto v = read_as<uint8_t>(address);
+        return v ? *v : 0;
+    }
+
+    std::optional<std::array<float, 3>> vec3(uint64_t address) const {
+        std::array<float, 3> value{};
+        if (!read(address, value.data(), sizeof(float) * 3)) return std::nullopt;
+        return value;
+    }
+
+    std::optional<std::array<float, 16>> matrix(uint64_t address) const {
+        std::array<float, 16> value{};
+        if (!read(address, value.data(), sizeof(float) * 16)) return std::nullopt;
+        return value;
+    }
+
+    std::string cstring(uint64_t address, size_t size = 128) const {
+        std::vector<char> buffer(size);
+        if (!read(address, buffer.data(), size)) return "";
+        const char* nul = static_cast<const char*>(std::memchr(buffer.data(), '\0', size));
+        const size_t length = nul ? static_cast<size_t>(nul - buffer.data()) : size;
+        return trim_ascii(std::string(buffer.data(), length));
+    }
+
+    bool is_alive() {
+        if (!handle_) return false;
+        if (hijack_source_.empty()) {
+            return WaitForSingleObject(handle_, 0) == WAIT_TIMEOUT;
+        }
+        const double now = now_epoch();
+        if (now - last_liveness_at_ < 0.5) return last_liveness_;
+        last_liveness_ = process_exists(pid_);
+        last_liveness_at_ = now;
+        return last_liveness_;
+    }
+
+    void close() {
+        if (handle_) {
+            sys_::close_handle(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+private:
+    HANDLE handle_ = nullptr;
+    NTSTATUS last_status_ = 0;
+    DWORD pid_ = 0;
+    uint64_t probe_address_ = 0;
+    std::wstring hijack_source_;
+    bool last_liveness_ = true;
+    double last_liveness_at_ = -1.0;
+};
+
+// --- AOB imza taramasi (runtime ofset cozumleme) ---
+
+struct BytePattern {
+    std::vector<uint8_t> bytes;
+    std::vector<uint8_t> wildcard;
+
+    bool parse(const char* text) {
+        bytes.clear();
+        wildcard.clear();
+        std::istringstream input(text);
+        std::string token;
+        while (input >> token) {
+            if (token == "?") {
+                bytes.push_back(0);
+                wildcard.push_back(1);
+                continue;
+            }
+            if (token.size() != 2) return false;
+            auto hex_value = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            const int hi = hex_value(token[0]);
+            const int lo = hex_value(token[1]);
+            if (hi < 0 || lo < 0) return false;
+            bytes.push_back(static_cast<uint8_t>((hi << 4) | lo));
+            wildcard.push_back(0);
+        }
+        return !bytes.empty();
+    }
+};
+
+struct ModuleSection {
+    uint64_t address = 0;
+    uint64_t size = 0;
+};
+
+static std::vector<ModuleSection> executable_sections(const Process& proc, uint64_t module_base) {
+    std::vector<ModuleSection> result;
+    IMAGE_DOS_HEADER dos{};
+    if (!proc.read(module_base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return result;
+    IMAGE_NT_HEADERS64 nt{};
+    if (!proc.read(module_base + static_cast<uint64_t>(dos.e_lfanew), &nt, sizeof(nt)) ||
+        nt.Signature != IMAGE_NT_SIGNATURE) {
+        return result;
+    }
+    const WORD count = nt.FileHeader.NumberOfSections;
+    if (count == 0 || count > 96) return result;
+    const uint64_t table = module_base + static_cast<uint64_t>(dos.e_lfanew) + 4 +
+        static_cast<uint64_t>(sizeof(IMAGE_FILE_HEADER)) + nt.FileHeader.SizeOfOptionalHeader;
+    std::vector<IMAGE_SECTION_HEADER> sections(count);
+    if (!proc.read(table, sections.data(), sections.size() * sizeof(IMAGE_SECTION_HEADER))) {
+        return result;
+    }
+    for (const IMAGE_SECTION_HEADER& section : sections) {
+        if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+        const uint64_t size = section.Misc.VirtualSize;
+        if (size == 0) continue;
+        result.push_back({module_base + section.VirtualAddress, size});
+    }
+    std::sort(result.begin(), result.end(), [](const ModuleSection& a, const ModuleSection& b) {
+        return a.address < b.address;
+    });
+    return result;
+}
+
+static std::optional<uint64_t> scan_pattern(const Process& proc, uint64_t module_base,
+    const BytePattern& pattern) {
+    const size_t plen = pattern.bytes.size();
+    if (plen == 0 || plen > 4096) return std::nullopt;
+    constexpr size_t kChunk = 4u << 20;
+    std::vector<uint8_t> buffer;
+    for (const ModuleSection& section : executable_sections(proc, module_base)) {
+        size_t offset = 0;
+        while (offset < section.size) {
+            const size_t remaining = static_cast<size_t>(section.size - offset);
+            const size_t chunk = std::min(kChunk, remaining);
+            const size_t read_size = std::min(remaining, chunk + plen - 1);
+            if (read_size < plen) break;
+            buffer.resize(read_size);
+            if (!proc.read(section.address + offset, buffer.data(), read_size)) {
+                offset += chunk;
+                continue;
+            }
+            const size_t limit = read_size - plen;
+            size_t i = 0;
+            while (i <= limit) {
+                if (!pattern.wildcard[0]) {
+                    const void* hit = std::memchr(buffer.data() + i, pattern.bytes[0], limit - i + 1);
+                    if (!hit) break;
+                    i = static_cast<size_t>(static_cast<const uint8_t*>(hit) - buffer.data());
+                }
+                bool match = true;
+                for (size_t j = 0; j < plen; ++j) {
+                    if (!pattern.wildcard[j] && buffer[i + j] != pattern.bytes[j]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) return section.address + offset + i;
+                ++i;
+            }
+            offset += chunk;
+        }
+    }
+    return std::nullopt;
+}
+
+static std::optional<uint64_t> resolve_rip_relative(const Process& proc, uint64_t match_address) {
+    int32_t displacement = 0;
+    if (!proc.read(match_address + 3, &displacement, sizeof(displacement))) return std::nullopt;
+    const uint64_t target = match_address + 7 + static_cast<int64_t>(displacement);
+    if (!is_user_ptr(target)) return std::nullopt;
+    return target;
+}
+
+struct PatternTarget {
+    const char* offset_name;
+    const char* pattern;
+};
+
+static const PatternTarget GLOBAL_PATTERNS[] = {
+    {"dwEntityList", PATTERN_ENTITY_LIST},
+    {"dwLocalPlayerController", PATTERN_LOCAL_CONTROLLER},
+    {"dwViewMatrix", PATTERN_VIEW_MATRIX},
+};
+
+static int apply_runtime_patterns(const Process& proc, uint64_t module_base, OffsetsMap& offsets) {
+    int resolved = 0;
+    for (const PatternTarget& target : GLOBAL_PATTERNS) {
+        BytePattern pattern;
+        if (!pattern.parse(target.pattern)) {
+            std::cerr << "patterns: " << target.offset_name << " imzasi gecersiz.\n";
+            continue;
+        }
+        const auto match = scan_pattern(proc, module_base, pattern);
+        if (!match) {
+            std::cerr << "patterns: " << target.offset_name
+                << " imzasi bulunamadi; dumper/onbellek degeri kullaniliyor.\n";
+            continue;
+        }
+        const auto target_address = resolve_rip_relative(proc, *match);
+        if (!target_address || *target_address < module_base) {
+            std::cerr << "patterns: " << target.offset_name << " riprel cozulemedi.\n";
+            continue;
+        }
+        const uint64_t offset = *target_address - module_base;
+        if (offset == 0 || offset >= 0x40000000ULL) {
+            std::cerr << "patterns: " << target.offset_name << " cozumlenen ofset makul degil.\n";
+            continue;
+        }
+        offsets[target.offset_name] = static_cast<int64_t>(offset);
+        ++resolved;
+    }
+    return resolved;
+}
+
+static uint64_t get_entity(const Process& proc, uint64_t entity_list, int index,
+    std::unordered_map<int, uint64_t>& chunk_cache) {
+    if (index <= 0 || index > ENTITY_INDEX_MASK) return 0;
+    const int chunk_index = (index & ENTITY_INDEX_MASK) >> ENTITY_CHUNK_SHIFT;
+    const int slot_index = index & ENTITY_SLOT_MASK;
+    auto it = chunk_cache.find(chunk_index);
+    uint64_t chunk;
+    if (it == chunk_cache.end()) {
+        chunk = proc.u64(entity_list + 8ULL * static_cast<uint64_t>(chunk_index) + ENTITY_CHUNK_OFFSET);
+        if (!is_user_ptr(chunk)) chunk = 0;
+        chunk_cache[chunk_index] = chunk;
+    } else {
+        chunk = it->second;
+    }
+    if (!chunk) return 0;
+    const uint64_t entity = proc.u64(chunk + ENTITY_CHUNK_STRIDE * static_cast<uint64_t>(slot_index));
+    return is_user_ptr(entity) ? entity : 0;
+}
+
+struct FieldSpec {
+    const char* name;
+    uint32_t size;
+    enum class Kind { U32, I32, U8 } kind;
+};
+
+static const std::vector<FieldSpec> CONTROLLER_FIELDS = {
+    {"m_hPlayerPawn", 4, FieldSpec::Kind::U32},
+    {"m_bPawnIsAlive", 1, FieldSpec::Kind::U8},
+};
+
+static const std::vector<FieldSpec> PAWN_FIELDS = {
+    {"m_iHealth", 4, FieldSpec::Kind::I32},
+    {"m_lifeState", 1, FieldSpec::Kind::U8},
+    {"m_iTeamNum", 1, FieldSpec::Kind::U8},
+};
+
+struct BlockField {
+    std::string name;
+    size_t rel;
+    FieldSpec::Kind kind;
+};
+
+struct Block {
+    uint64_t base = 0;
+    size_t size = 0;
+    std::vector<BlockField> layout;
+};
+
+static std::optional<Block> pack_block(const OffsetsMap& offsets, const std::vector<FieldSpec>& fields) {
+    uint64_t base = UINT64_MAX;
+    uint64_t end = 0;
+    for (const FieldSpec& f : fields) {
+        const uint64_t off = static_cast<uint64_t>(offsets.at(f.name));
+        base = std::min(base, off);
+        end = std::max(end, off + f.size);
+    }
+    const uint64_t size = end - base;
+    if (size > static_cast<uint64_t>(MAX_BLOCK_READ)) return std::nullopt;
+    Block block;
+    block.base = base;
+    block.size = static_cast<size_t>(size);
+    for (const FieldSpec& f : fields) {
+        block.layout.push_back({f.name, static_cast<size_t>(static_cast<uint64_t>(offsets.at(f.name)) - base), f.kind});
+    }
+    return block;
+}
+
+static std::optional<std::vector<int64_t>> read_fields(const Process& proc, uint64_t address,
+    const OffsetsMap& offsets,
+    const std::optional<Block>& block,
+    const std::vector<FieldSpec>& fields) {
+    if (block) {
+        std::vector<uint8_t> data(block->size);
+        if (proc.read(address + block->base, data.data(), data.size())) {
+            std::vector<int64_t> values;
+            values.reserve(block->layout.size());
+            for (const BlockField& lf : block->layout) {
+                const uint8_t* p = data.data() + lf.rel;
+                if (lf.kind == FieldSpec::Kind::U32) {
+                    uint32_t v = 0;
+                    std::memcpy(&v, p, 4);
+                    values.push_back(v);
+                } else if (lf.kind == FieldSpec::Kind::I32) {
+                    int32_t v = 0;
+                    std::memcpy(&v, p, 4);
+                    values.push_back(v);
+                } else {
+                    values.push_back(*p);
+                }
+            }
+            return values;
+        }
+    }
+    std::vector<int64_t> values;
+    for (const FieldSpec& f : fields) {
+        const uint64_t off = static_cast<uint64_t>(offsets.at(f.name));
+        if (f.kind == FieldSpec::Kind::U8) {
+            auto v = proc.read_as<uint8_t>(address + off);
+            if (!v) return std::nullopt;
+            values.push_back(*v);
+        } else if (f.kind == FieldSpec::Kind::U32) {
+            auto v = proc.read_as<uint32_t>(address + off);
+            if (!v) return std::nullopt;
+            values.push_back(*v);
+        } else {
+            auto v = proc.read_as<int32_t>(address + off);
+            if (!v) return std::nullopt;
+            values.push_back(*v);
+        }
+    }
+    return values;
+}
+
+struct NameCacheEntry {
+    std::string name;
+    double at = 0.0;
+};
+
+using NameCache = std::map<std::pair<uint64_t, uint32_t>, NameCacheEntry>;
+
+static std::string player_name(const Process& proc, uint64_t controller, uint32_t pawn_handle,
+    const OffsetsMap& offsets, NameCache* cache, double now) {
+    if (!cache) return proc.cstring(controller + static_cast<uint64_t>(offsets.at("m_iszPlayerName")), 128);
+    const std::pair<uint64_t, uint32_t> key{controller, pawn_handle};
+    auto it = cache->find(key);
+    if (it != cache->end() && now - it->second.at < NAME_CACHE_TTL) return it->second.name;
+    std::string name = proc.cstring(controller + static_cast<uint64_t>(offsets.at("m_iszPlayerName")), 128);
+    if (cache->size() > 256) cache->clear();
+    (*cache)[key] = NameCacheEntry{name, now};
+    return name;
+}
+
+static std::optional<std::pair<double, double>> world_to_screen(const std::array<float, 16>& matrix,
+    const std::array<float, 3>& point,
+    double width, double height) {
+    const double x = point[0], y = point[1], z = point[2];
+    const double clip_x = x * matrix[0] + y * matrix[1] + z * matrix[2] + matrix[3];
+    const double clip_y = x * matrix[4] + y * matrix[5] + z * matrix[6] + matrix[7];
+    const double clip_w = x * matrix[12] + y * matrix[13] + z * matrix[14] + matrix[15];
+    if (!(clip_w > 0.01)) return std::nullopt;
+    if (!std::isfinite(clip_x) || !std::isfinite(clip_y)) return std::nullopt;
+    const double ndc_x = clip_x / clip_w;
+    const double ndc_y = clip_y / clip_w;
+    const double screen_x = (width * 0.5) * ndc_x + width * 0.5;
+    const double screen_y = -(height * 0.5) * ndc_y + height * 0.5;
+    if (!std::isfinite(screen_x) || !std::isfinite(screen_y)) return std::nullopt;
+    return std::make_pair(screen_x, screen_y);
+}
+
+struct Player {
+    uint64_t controller = 0;
+    uint64_t pawn = 0;
+    std::string name;
+    int health = 0;
+    int team = 0;
+    uint8_t life_state = 0;
+    std::array<float, 3> origin{};
+    std::array<float, 3> view_offset{};
+};
+
+struct Snapshot {
+    uint64_t entity_list = 0;
+    uint64_t local_controller = 0;
+    uint64_t local_pawn = 0;
+    uint8_t local_team = 0;
+    std::optional<std::array<float, 16>> matrix;
+    std::vector<Player> players;
+};
+
+static Snapshot read_snapshot(const Process& proc, uint64_t base, const OffsetsMap& offsets,
+    NameCache* name_cache = nullptr) {
+    Snapshot info;
+    const uint64_t entity_list = proc.u64(base + static_cast<uint64_t>(offsets.at("dwEntityList")));
+    const uint64_t local_controller = proc.u64(base + static_cast<uint64_t>(offsets.at("dwLocalPlayerController")));
+    info.entity_list = entity_list;
+    info.local_controller = local_controller;
+
+    if (!is_user_ptr(entity_list)) return info;
+
+    const std::optional<Block> controller_block = pack_block(offsets, CONTROLLER_FIELDS);
+    const std::optional<Block> pawn_block = pack_block(offsets, PAWN_FIELDS);
+    std::unordered_map<int, uint64_t> chunk_cache;
+
+    // Yerel pawn'i controller'in m_hPlayerPawn tutamacindan bul (dwLocalPlayerPawn globaline bagimlilik yok).
+    if (is_user_ptr(local_controller)) {
+        auto controller_values = read_fields(proc, local_controller, offsets, controller_block, CONTROLLER_FIELDS);
+        if (controller_values) {
+            const uint32_t pawn_handle = static_cast<uint32_t>((*controller_values)[0]);
+            if (pawn_handle != 0 && pawn_handle != INVALID_ENTITY_HANDLE) {
+                info.local_pawn = get_entity(proc, entity_list,
+                    static_cast<int>(pawn_handle & ENTITY_INDEX_MASK), chunk_cache);
+            }
+        }
+    }
+    if (is_user_ptr(info.local_pawn)) {
+        info.local_team = proc.u8(info.local_pawn + static_cast<uint64_t>(offsets.at("m_iTeamNum")));
+    }
+    info.matrix = proc.matrix(base + static_cast<uint64_t>(offsets.at("dwViewMatrix")));
+    if (!info.matrix) return info;
+
+    const double now = now_epoch();
+
+    for (int index = 1; index <= MAX_PLAYERS; ++index) {
+        const uint64_t controller = get_entity(proc, entity_list, index, chunk_cache);
+        if (!controller || controller == local_controller) continue;
+
+        auto controller_values = read_fields(proc, controller, offsets, controller_block, CONTROLLER_FIELDS);
+        if (!controller_values) continue;
+        const uint32_t pawn_handle = static_cast<uint32_t>((*controller_values)[0]);
+        const bool controller_alive = (*controller_values)[1] != 0;
+        if (!controller_alive) continue;
+        if (pawn_handle == 0 || pawn_handle == INVALID_ENTITY_HANDLE) continue;
+
+        const uint64_t pawn =
+            get_entity(proc, entity_list, static_cast<int>(pawn_handle & ENTITY_INDEX_MASK), chunk_cache);
+        if (!pawn || pawn == info.local_pawn) continue;
+
+        auto pawn_values = read_fields(proc, pawn, offsets, pawn_block, PAWN_FIELDS);
+        if (!pawn_values) continue;
+        const int health = static_cast<int>((*pawn_values)[0]);
+        const uint8_t life_state = static_cast<uint8_t>((*pawn_values)[1]);
+        const int team = static_cast<int>((*pawn_values)[2]);
+        if (life_state != 0 || health <= 0) continue;
+        if (team != 2 && team != 3) continue;
+        if (info.local_team != 0 && team == info.local_team) continue;
+
+        const uint64_t scene_node = proc.u64(pawn + static_cast<uint64_t>(offsets.at("m_pGameSceneNode")));
+        if (!is_user_ptr(scene_node)) continue;
+        auto origin = proc.vec3(scene_node + static_cast<uint64_t>(offsets.at("m_vecAbsOrigin")));
+        if (!origin) continue;
+        auto view_offset = proc.vec3(pawn + static_cast<uint64_t>(offsets.at("m_vecViewOffset")));
+
+        Player player;
+        player.controller = controller;
+        player.pawn = pawn;
+        player.name = player_name(proc, controller, pawn_handle, offsets, name_cache, now);
+        player.health = health;
+        player.team = team;
+        player.life_state = life_state;
+        player.origin = *origin;
+        player.view_offset = view_offset ? *view_offset : std::array<float, 3>{0.0f, 0.0f, 0.0f};
+        info.players.push_back(std::move(player));
+    }
+    return info;
+}
+
+// --- yardimcilar ---
+
+static COLORREF color_from_hex(const std::string& hex) {
+    unsigned value = 0;
+    if (hex.size() == 7 && hex[0] == '#') {
+        value = static_cast<unsigned>(std::strtoul(hex.c_str() + 1, nullptr, 16));
+    }
+    return RGB(static_cast<BYTE>((value >> 16) & 0xFF), static_cast<BYTE>((value >> 8) & 0xFF),
+        static_cast<BYTE>(value & 0xFF));
+}
+
+static COLORREF team_color_ref(int team) {
+    auto it = TEAM_COLORS.find(team);
+    if (it != TEAM_COLORS.end()) return color_from_hex(it->second);
+    return RGB(255, 255, 255);
+}
+
+static std::wstring utf8_to_wide(const std::string& text) {
+    if (text.empty()) return L"";
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (size <= 0) return L"";
+    std::wstring out(static_cast<size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size);
+    return out;
+}
+
+static std::string wide_to_utf8(const std::wstring& text) {
+    if (text.empty()) return "";
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+        nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return "";
+    std::string out(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size,
+        nullptr, nullptr);
+    return out;
+}
+
+// --- overlay ---
+
+class Overlay {
+public:
+    Overlay() = default;
+    ~Overlay() { destroy(); }
+
+    Overlay(const Overlay&) = delete;
+    Overlay& operator=(const Overlay&) = delete;
+
+    bool create(HINSTANCE instance) {
+        instance_ = instance;
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &Overlay::window_proc;
+        wc.hInstance = instance_;
+        wc.lpszClassName = OVERLAY_CLASS_NAME;
+        if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+
+        width_ = GetSystemMetrics(SM_CXSCREEN);
+        height_ = GetSystemMetrics(SM_CYSCREEN);
+        screen_x_ = 0;
+        screen_y_ = 0;
+        if (width_ <= 0 || height_ <= 0) return false;
+
+        hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            OVERLAY_CLASS_NAME, L"cs2_wallhack_overlay", WS_POPUP, screen_x_, screen_y_,
+            width_, height_, nullptr, nullptr, instance_, this);
+        if (!hwnd_) return false;
+
+        HDC screen_dc = GetDC(nullptr);
+        if (!screen_dc) return false;
+        memory_dc_ = CreateCompatibleDC(screen_dc);
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = width_;
+        bmi.bmiHeader.biHeight = -height_;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        bitmap_ = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        ReleaseDC(nullptr, screen_dc);
+        if (!memory_dc_ || !bitmap_ || !bits) return false;
+        pixels_ = static_cast<uint8_t*>(bits);
+        old_bitmap_ = SelectObject(memory_dc_, bitmap_);
+        font_ = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        return true;
+    }
+
+    void destroy() {
+        if (font_) {
+            DeleteObject(font_);
+            font_ = nullptr;
+        }
+        if (memory_dc_) {
+            if (old_bitmap_) SelectObject(memory_dc_, old_bitmap_);
+            DeleteDC(memory_dc_);
+            memory_dc_ = nullptr;
+        }
+        if (bitmap_) {
+            DeleteObject(bitmap_);
+            bitmap_ = nullptr;
+        }
+        if (hwnd_) {
+            DestroyWindow(hwnd_);
+            hwnd_ = nullptr;
+        }
+        if (instance_) UnregisterClassW(OVERLAY_CLASS_NAME, instance_);
+        old_bitmap_ = nullptr;
+        pixels_ = nullptr;
+    }
+
+    bool pump_messages() {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) return false;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        return true;
+    }
+
+    void render(const Snapshot& snapshot) {
+        if (!hwnd_ || !memory_dc_ || !pixels_) return;
+        std::memset(pixels_, 0, static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u);
+        if (snapshot.matrix && !snapshot.players.empty() && font_) {
+            const HGDIOBJ old_font = SelectObject(memory_dc_, font_);
+            const int old_bk_mode = SetBkMode(memory_dc_, TRANSPARENT);
+            for (const Player& player : snapshot.players) draw_player(snapshot, player);
+            SetBkMode(memory_dc_, old_bk_mode);
+            SelectObject(memory_dc_, old_font);
+        }
+        // GDI alfa kanalini sifir birakir; ULW_ALPHA icin dolu pikselleri opak yap.
+        uint32_t* px = reinterpret_cast<uint32_t*>(pixels_);
+        const size_t count = static_cast<size_t>(width_) * static_cast<size_t>(height_);
+        for (size_t i = 0; i < count; ++i) {
+            if ((px[i] & 0x00FFFFFFu) != 0) px[i] |= 0xFF000000u;
+        }
+        POINT source{0, 0};
+        POINT dest{screen_x_, screen_y_};
+        SIZE size{width_, height_};
+        BLENDFUNCTION blend{};
+        blend.BlendOp = AC_SRC_OVER;
+        blend.SourceConstantAlpha = 255;
+        blend.AlphaFormat = AC_SRC_ALPHA;
+        UpdateLayeredWindow(hwnd_, nullptr, &dest, &size, memory_dc_, &source, 0, &blend, ULW_ALPHA);
+    }
+
+private:
+    static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+        if (message == WM_DESTROY) {
+            PostQuitMessage(0);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, message, wparam, lparam);
+    }
+
+    void draw_player(const Snapshot& snapshot, const Player& player) {
+        const std::array<float, 3> head_world = {
+            player.origin[0] + player.view_offset[0],
+            player.origin[1] + player.view_offset[1],
+            player.origin[2] + player.view_offset[2],
+        };
+        const auto head = world_to_screen(*snapshot.matrix, head_world, width_, height_);
+        const auto feet = world_to_screen(*snapshot.matrix, player.origin, width_, height_);
+        if (!head || !feet) return;
+
+        const double box_height = feet->second - head->second;
+        if (box_height < MIN_BOX_HEIGHT) return;
+        const double box_width = box_height * BOX_WIDTH_RATIO;
+        const double center_x = (head->first + feet->first) * 0.5;
+        const double left = center_x - box_width * 0.5;
+        const double right = center_x + box_width * 0.5;
+        const double top = head->second;
+        const double bottom = feet->second;
+        if (right < 0.0 || left > static_cast<double>(width_) || bottom < 0.0 ||
+            top > static_cast<double>(height_)) {
+            return;
+        }
+
+        const COLORREF color = team_color_ref(player.team);
+        const int l = static_cast<int>(std::lround(left));
+        const int t = static_cast<int>(std::lround(top));
+        const int r = static_cast<int>(std::lround(right));
+        const int b = static_cast<int>(std::lround(bottom));
+
+        const HPEN pen = CreatePen(PS_SOLID, 1, color);
+        const HGDIOBJ old_pen = pen ? SelectObject(memory_dc_, pen) : nullptr;
+        const HGDIOBJ old_brush = SelectObject(memory_dc_, GetStockObject(NULL_BRUSH));
+        Rectangle(memory_dc_, l, t, r, b);
+
+        const int health = std::clamp(player.health, 0, 100);
+        const double ratio = static_cast<double>(health) / 100.0;
+        const int bar_left = l - 6;
+        const int bar_right = bar_left + 3;
+        RECT background{bar_left, t, bar_right, b};
+        const HBRUSH background_brush = CreateSolidBrush(RGB(0, 0, 0));
+        if (background_brush) {
+            FillRect(memory_dc_, &background, background_brush);
+            DeleteObject(background_brush);
+        }
+        if (ratio > 0.0) {
+            const int filled_top = b - static_cast<int>(std::lround(static_cast<double>(b - t) * ratio));
+            RECT filled{bar_left, filled_top, bar_right, b};
+            const COLORREF health_color = ratio > 0.5 ? RGB(80, 220, 120)
+                : (ratio > 0.25 ? RGB(240, 200, 70) : RGB(235, 80, 80));
+            const HBRUSH fill_brush = CreateSolidBrush(health_color);
+            if (fill_brush) {
+                FillRect(memory_dc_, &filled, fill_brush);
+                DeleteObject(fill_brush);
+            }
+        }
+
+        if (font_) {
+            const std::wstring name = utf8_to_wide(player.name);
+            if (!name.empty()) {
+                SetTextColor(memory_dc_, color);
+                RECT text_rect{l - 80, t - 18, r + 80, t - 2};
+                DrawTextW(memory_dc_, name.c_str(), -1, &text_rect,
+                    DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+            }
+        }
+
+        SelectObject(memory_dc_, old_brush);
+        if (old_pen) SelectObject(memory_dc_, old_pen);
+        if (pen) DeleteObject(pen);
+    }
+
+    HINSTANCE instance_ = nullptr;
+    HWND hwnd_ = nullptr;
+    HDC memory_dc_ = nullptr;
+    HBITMAP bitmap_ = nullptr;
+    HGDIOBJ old_bitmap_ = nullptr;
+    uint8_t* pixels_ = nullptr;
+    HFONT font_ = nullptr;
+    int width_ = 0;
+    int height_ = 0;
+    int screen_x_ = 0;
+    int screen_y_ = 0;
+};
+
+// --- diag / update-offsets ---
+
+static int run_diag(const LoadResult& loaded) {
+    auto pid = find_pid(PROCESS_NAME);
+    if (!pid) {
+        std::cerr << "cs2.exe calismiyor.\n";
+        return 1;
+    }
+    const uint64_t module_base = find_module_base(*pid, MODULE_NAME);
+    if (!module_base) {
+        std::cerr << "cs2.exe icinde client.dll bulunamadi.\n";
+        return 1;
+    }
+    Process proc(*pid, module_base);
+    if (!proc.is_open()) {
+        std::cerr << "process acilamadi (NTSTATUS 0x" << std::hex << std::uppercase
+            << static_cast<uint32_t>(proc.last_status()) << std::dec << ")\n";
+        return 1;
+    }
+    OffsetsMap offsets = loaded.offsets;
+    const int pattern_hits = apply_runtime_patterns(proc, module_base, offsets);
+    const Snapshot snapshot = read_snapshot(proc, module_base, offsets, nullptr);
+
+    std::cout << "pid: " << *pid << "\n";
+    std::cout << "client.dll: 0x" << std::hex << std::uppercase << module_base << std::dec << "\n";
+    std::cout << "offsets kaynagi: " << loaded.source << "\n";
+    std::cout << "runtime imza: " << pattern_hits << "/" << (sizeof(GLOBAL_PATTERNS) / sizeof(GLOBAL_PATTERNS[0])) << "\n";
+    std::cout << "handle kaynagi: "
+        << (proc.hijack_source().empty() ? "kendi NtOpenProcess tutamacimiz"
+                                         : wide_to_utf8(proc.hijack_source())) << "\n";
+    std::cout << "stub konumu: " << wide_to_utf8(sys_::stub_source()) << "\n";
+    std::cout << "entity_list: 0x" << std::hex << snapshot.entity_list
+        << " local_controller: 0x" << snapshot.local_controller
+        << " local_pawn: 0x" << snapshot.local_pawn << std::dec << "\n";
+    std::cout << "local_team: " << static_cast<int>(snapshot.local_team) << "\n";
+    std::cout << "view_matrix: " << (snapshot.matrix ? "ok" : "yok") << "\n";
+    std::cout << "oyuncu sayisi: " << snapshot.players.size() << "\n";
+    for (const Player& player : snapshot.players) {
+        std::cout << "  " << (player.name.empty() ? "<isimsiz>" : player.name)
+            << " | takim=" << player.team << " | saglik=" << player.health
+            << " | canli=" << (player.life_state == 0 && player.health > 0 ? 1 : 0)
+            << " | origin=(" << std::fixed << std::setprecision(1) << player.origin[0] << ", "
+            << player.origin[1] << ", " << player.origin[2] << ")\n";
+    }
+    return 0;
+}
+
+static int run_update_offsets() {
+    std::string error;
+    auto fetched = fetch_dumper_offsets(error);
+    if (!fetched) {
+        std::cerr << "offsets guncellenemedi: " << error << "\n";
+        return 1;
+    }
+    const std::wstring path = cache_path();
+    if (!write_cache(path, *fetched)) {
+        std::cerr << "onbellek dosyasi yazilamadi: " << wide_to_utf8(path) << "\n";
+        return 1;
+    }
+    auto check = read_cache(path);
+    if (!check || check->offsets != *fetched) {
+        std::cerr << "onbellek dosyasi dogrulanamadi: " << wide_to_utf8(path) << "\n";
+        return 1;
+    }
+    std::cout << "offsets guncellendi: " << fetched->size() << " alan -> " << wide_to_utf8(path) << "\n";
+    return 0;
+}
+
+// --- overlay dongusu ---
+
+static int run_overlay(const LoadResult& loaded) {
+    Overlay overlay;
+    if (!overlay.create(GetModuleHandleW(nullptr))) die("overlay penceresi olusturulamadi.");
+    timeBeginPeriod(1);
+
+    std::unique_ptr<Process> proc;
+    uint64_t module_base = 0;
+    double last_wait_print = 0.0;
+    double next_frame = now_epoch();
+    NameCache name_cache;
+    OffsetsMap active_offsets = loaded.offsets;
+
+    while (overlay.pump_messages()) {
+        if (!proc || !proc->is_alive() || module_base == 0) {
+            proc.reset();
+            module_base = 0;
+            active_offsets = loaded.offsets;
+            auto pid = find_pid(PROCESS_NAME);
+            if (pid) {
+                module_base = find_module_base(*pid, MODULE_NAME);
+                if (module_base) {
+                    auto opened = std::make_unique<Process>(*pid, module_base);
+                    if (opened->is_open()) {
+                        active_offsets = loaded.offsets;
+                        const int hits = apply_runtime_patterns(*opened, module_base, active_offsets);
+                        std::cout << "offsetlar: " << hits << "/3 global runtime imzasiyla bulundu"
+                            << " | handle: "
+                            << (opened->hijack_source().empty() ? "kendi tutamacimiz"
+                                                                : wide_to_utf8(opened->hijack_source()))
+                            << " | stub: " << wide_to_utf8(sys_::stub_source()) << "\n" << std::flush;
+                        proc = std::move(opened);
+                        name_cache.clear();
+                    } else {
+                        module_base = 0;
+                    }
+                }
+            }
+            if (!proc || module_base == 0) {
+                const double now = now_epoch();
+                if (now - last_wait_print >= ERROR_REPRINT_S) {
+                    std::cout << "cs2.exe bekleniyor...\n" << std::flush;
+                    last_wait_print = now;
+                }
+                overlay.render(Snapshot{});
+                Sleep(static_cast<DWORD>(ATTACH_RETRY_S * 1000.0));
+                next_frame = now_epoch();
+                continue;
+            }
+        }
+
+        const Snapshot snapshot = read_snapshot(*proc, module_base, active_offsets, &name_cache);
+        overlay.render(snapshot);
+
+        const double now = now_epoch();
+        next_frame += static_cast<double>(FRAME_MS) / 1000.0;
+        if (next_frame < now) next_frame = now;
+        const double delay = next_frame - now;
+        if (delay > 0.0) Sleep(static_cast<DWORD>(delay * 1000.0));
+    }
+
+    timeEndPeriod(1);
+    return 0;
+}
+
+// --- argumanlar ve main ---
+
+struct Options {
+    std::optional<std::wstring> offsets_path;
+    bool diag = false;
+    bool update_offsets = false;
+    bool help = false;
+};
+
+static void print_usage() {
+    std::cout << "kullanim: cs2_wallhack [secenekler]\n"
+        << "  --offsets <dosya>   offsets JSON dosyasini elle kullan\n"
+        << "  --diag              tek seferlik tani ciktisi yazdir\n"
+        << "  --update-offsets    a2x/cs2-dumper degerlerini simdi indir ve onbellege yaz\n"
+        << "  --help, -h          bu yardimi goster\n";
+}
+
+static std::optional<Options> parse_args(int argc, wchar_t** argv, std::string& error) {
+    Options options;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring arg = argv[i];
+        if (arg == L"--offsets") {
+            if (i + 1 >= argc) {
+                error = "--offsets icin dosya yolu eksik";
+                return std::nullopt;
+            }
+            options.offsets_path = argv[++i];
+        } else if (arg == L"--diag") {
+            options.diag = true;
+        } else if (arg == L"--update-offsets") {
+            options.update_offsets = true;
+        } else if (arg == L"--help" || arg == L"-h") {
+            options.help = true;
+        } else {
+            error = "bilinmeyen arguman: " + wide_to_utf8(arg);
+            return std::nullopt;
+        }
+    }
+    return options;
+}
+
+int wmain(int argc, wchar_t** argv) {
+    enable_debug_privilege();
+    std::string arg_error;
+    const auto options = parse_args(argc, argv, arg_error);
+    if (!options) {
+        std::cerr << arg_error << "\n";
+        print_usage();
+        return 2;
+    }
+    if (options->help) {
+        print_usage();
+        return 0;
+    }
+    if (options->update_offsets) return run_update_offsets();
+
+    const LoadResult loaded = load_offsets(options->offsets_path);
+    std::cout << "offsets: " << loaded.source << "\n" << std::flush;
+    if (options->diag) return run_diag(loaded);
+    return run_overlay(loaded);
+}
